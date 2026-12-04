@@ -1,0 +1,28 @@
+import {
+  type ApiRequest,
+  type ApiResponse,
+  isAuthorizedRequest,
+  loadStore,
+  saveStore,
+  setNoStoreHeaders,
+} from '../_lib/store.js';
+
+export default async function handler(req: ApiRequest, res: ApiResponse): Promise<void> {
+  setNoStoreHeaders(res);
+  if (req.method !== 'DELETE') {
+    res.status(405).json({ error: 'Method not allowed' });
+    return;
+  }
+  if (!(await isAuthorizedRequest(req))) {
+    res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+
+  const rawParam = req.query?.filename;
+  const filename = Array.isArray(rawParam) ? rawParam[0] : rawParam || '';
+  const target = decodeURIComponent(filename);
+  const store = await loadStore();
+  store.downloads = store.downloads.filter((item) => item.filename !== target);
+  await saveStore(store);
+  res.status(200).json({ ok: true });
+}
