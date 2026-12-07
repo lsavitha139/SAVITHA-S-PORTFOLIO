@@ -1,0 +1,1699 @@
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import QRCode from 'qrcode';
+import {
+  ArrowLeft,
+  Briefcase,
+  Check,
+  Code2,
+  Copy,
+  Download,
+  FileText,
+  GraduationCap,
+  Image as ImageIcon,
+  Inbox,
+  LockKeyhole,
+  LogOut,
+  Music,
+  Plus,
+  RotateCcw,
+  Save,
+  Share2,
+  Trash2,
+  Upload,
+  User,
+  X,
+} from 'lucide-react';
+import { DEFAULT_AVATAR_URL } from '../data/defaultPortfolio';
+import type {
+  ContactSubmission,
+  EducationItem,
+  ExperienceItem,
+  PortfolioData,
+  ProjectItem,
+  SkillItem,
+  UploadedFileItem,
+} from '../types/portfolio';
+import { compressImageFile, isImageFile, readFileAsDataUrl } from '../utils/media';
+import {
+  deleteSubmissionLocally,
+  isJsonResponse,
+  loadSavedSubmissions,
+  removeFileLocally,
+  saveFileLocally,
+  savePortfolioLocally,
+} from '../utils/storage';
+
+interface AdminDashboardProps {
+  data: PortfolioData;
+  uploadedFiles: UploadedFileItem[];
+  token: string | null;
+  storageMode: 'cloud' | 'file' | 'ephemeral' | null;
+  onTokenChange: (nextToken: string | null) => void;
+  onStorageModeChange: (nextMode: 'cloud' | 'file' | 'ephemeral') => void;
+  onBackToPortfolio: () => void;
+  onRefreshUploads: () => Promise<void>;
+  onUpdateDataLocally: (next: PortfolioData) => void;
+}
+
+type AdminSection = 'profile' | 'experience' | 'projects' | 'skills' | 'education' | 'gallery' | 'inbox';
+
+export default function AdminDashboard({
+  data,
+  uploadedFiles,
+  token,
+  storageMode,
+  onTokenChange,
+  onStorageModeChange,
+  onBackToPortfolio,
+  onRefreshUploads,
+  onUpdateDataLocally,
+}: AdminDashboardProps) {
+  const [password, setPassword] = useState('');
+  const [loginError, setLoginError] = useState('');
+  const [loggingIn, setLoggingIn] = useState(false);
+
+  const [section, setSection] = useState<AdminSection>('profile');
+  const [draft, setDraft] = useState<PortfolioData>(data);
+  const [submissions, setSubmissions] = useState<ContactSubmission[]>([]);
+  const [loadingInbox, setLoadingInbox] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [autoSaveState, setAutoSaveState] = useState<'idle' | 'saving' | 'saved'>('saved');
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [syncUrl, setSyncUrl] = useState<string | null>(null);
+  const [syncQrUrl, setSyncQrUrl] = useState<string | null>(null);
+  const [copiedSync, setCopiedSync] = useState(false);
+  const lastSavedJsonRef = useRef<string>(JSON.stringify(data));
+  const latestDraftRef = useRef<PortfolioData>(data);
+  const autoSaveTimerRef = useRef<number | null>(null);
+  const tokenRef = useRef<string | null>(token);
+
+  useEffect(() => {
+    tokenRef.current = token;
+  }, [token]);
+
+  useEffect(() => {
+    latestDraftRef.current = draft;
+  }, [draft]);
+
+  useEffect(() => {
+    const incoming = JSON.stringify(data);
+    const localDirty = JSON.stringify(latestDraftRef.current) !== lastSavedJsonRef.current;
+    if (incoming !== lastSavedJsonRef.current && !localDirty && autoSaveState !== 'saving') {
+      lastSavedJsonRef.current = incoming;
+      setDraft(data);
+    }
+  }, [data, autoSaveState]);
+
+  const notify = (msg: string) => {
+    setStatusMessage(msg);
+    setTimeout(() => setStatusMessage(null), 3500);
+  };
+
+  const fetchSubmissions = useCallback(async (authToken: string) => {
+    setLoadingInbox(true);
+    try {
+      const localList = await loadSavedSubmissions();
+      let merged = [...localList];
+      try {
+        const res = await fetch('/api/admin/submissions', {
+          headers: { Authorization: `Bearer ${authToken}` },
+        });
+        if (isJsonResponse(res)) {
+          const serverList = (await res.json()) as ContactSubmission[];
+          for (const item of serverList) {
+            if (!merged.some((m) => m.id === item.id)) {
+              merged.push(item);
+            }
+          }
+        }
+      } catch {
+        // Static Vercel host: rely on local IndexedDB submissions
+      }
+      merged.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      setSubmissions(merged);
+    } finally {
+      setLoadingInbox(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (token) {
+      void fetchSubmissions(token);
+    }
+  }, [token, fetchSubmissions]);
+
+  const handleLogin = async (e: FormEvent) => {
+    e.preventDefault();
+    setLoginError('');
+    setLoggingIn(true);
+    try {
+      const res = await fetch('/api/admin/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password }),
+      });
+      if (isJsonResponse(res)) {
+        const json = (await res.json()) as {
+          token: string;
+          storageMode?: 'cloud' | 'file' | 'ephemeral';
+        };
+        if (json.storageMode) {
+          onStorageModeChange(json.storageMode);
+        }
+        onTokenChange(json.token);
+        setPassword('');
+        return;
+      }
+      if (res.status === 401) {
+        setLoginError('Invalid passcode. Please check and try again.');
+        return;
+      }
+      setLoginError('Authentication service is unavailable.');
+    } catch {
+      setLoginError('Unable to reach authentication server.');
+    } finally {
+      setLoggingIn(false);
+    }
+  };
+
+  const handleLogout = () => {
+    const activeToken = tokenRef.current;
+    if (activeToken) {
+      void fetch('/api/admin/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${activeToken}` },
+      }).catch(() => {});
+    }
+    onTokenChange(null);
+  };
+
+  const persistPortfolio = useCallback(
+    async (next: PortfolioData, message?: string) => {
+      const activeToken = tokenRef.current;
+      if (!activeToken) return;
+      setSaving(true);
+      setAutoSaveState('saving');
+      const stamped: PortfolioData = {
+        ...next,
+        updatedAt: new Date().toISOString(),
+      };
+      lastSavedJsonRef.current = JSON.stringify(stamped);
+      onUpdateDataLocally(stamped);
+      await savePortfolioLocally(stamped, true);
+
+      try {
+        const res = await fetch('/api/portfolio', {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${activeToken}`,
+          },
+          body: JSON.stringify(stamped),
+          keepalive: true,
+        });
+        if (res.status === 401) {
+          setLoginError('Admin session expired. Please unlock again to sync changes.');
+          onTokenChange(null);
+          return;
+        }
+        if (isJsonResponse(res)) {
+          const json = (await res.json()) as { storageMode?: 'cloud' | 'file' | 'ephemeral' };
+          if (json.storageMode) {
+            onStorageModeChange(json.storageMode);
+          }
+        }
+      } catch {
+        // Offline/network fallback: IndexedDB & localStorage already saved
+      } finally {
+        setSaving(false);
+        setAutoSaveState('saved');
+        if (message) notify(message);
+      }
+    },
+    [onStorageModeChange, onTokenChange, onUpdateDataLocally]
+  );
+
+  // Automatic debounced save on every single change in draft + flush on tab close/unmount
+  useEffect(() => {
+    if (!token) return;
+    const serialized = JSON.stringify(draft);
+    if (serialized === lastSavedJsonRef.current) return;
+
+    setAutoSaveState('saving');
+    if (autoSaveTimerRef.current !== null) {
+      window.clearTimeout(autoSaveTimerRef.current);
+    }
+    autoSaveTimerRef.current = window.setTimeout(() => {
+      void persistPortfolio(latestDraftRef.current);
+    }, 300);
+
+    return () => {
+      if (autoSaveTimerRef.current !== null) {
+        window.clearTimeout(autoSaveTimerRef.current);
+      }
+    };
+  }, [draft, token, persistPortfolio]);
+
+  useEffect(() => {
+    if (!token) return;
+    const flushNow = () => {
+      if (JSON.stringify(latestDraftRef.current) !== lastSavedJsonRef.current) {
+        void persistPortfolio(latestDraftRef.current);
+      }
+    };
+    window.addEventListener('beforeunload', flushNow);
+    return () => {
+      window.removeEventListener('beforeunload', flushNow);
+      flushNow();
+    };
+  }, [token, persistPortfolio]);
+
+  const handleAvatarChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const compressed = await compressImageFile(file, 500, 500, 0.82);
+      const next: PortfolioData = {
+        ...draft,
+        profile: { ...draft.profile, avatarUrl: compressed },
+      };
+      setDraft(next);
+      await persistPortfolio(next, 'Profile avatar saved automatically.');
+    } catch {
+      notify('Failed to process avatar image.');
+    }
+  };
+
+  const handleExportBackup = () => {
+    const blob = new Blob([JSON.stringify(draft, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `savitha_portfolio_backup_${Date.now()}.json`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  };
+
+  const handleImportBackup = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const parsed = JSON.parse(String(reader.result)) as PortfolioData;
+        if (parsed && parsed.profile) {
+          setDraft(parsed);
+          await persistPortfolio(parsed, 'Portfolio backup imported and saved.');
+        } else {
+          notify('Invalid portfolio backup JSON.');
+        }
+      } catch {
+        notify('Could not parse backup JSON.');
+      }
+    };
+    reader.readAsText(file);
+  };
+
+  const handleGenerateSyncUrl = async () => {
+    try {
+      const fullEncoded = btoa(encodeURIComponent(JSON.stringify(draft)));
+      let generatedUrl = '';
+      if (fullEncoded.length <= 12000) {
+        generatedUrl = `${window.location.origin}${window.location.pathname}?sync=${fullEncoded}`;
+      } else {
+        const compact: PortfolioData = {
+          ...draft,
+          profile: {
+            ...draft.profile,
+            avatarUrl: draft.profile.avatarUrl.startsWith('data:')
+              ? '/src/assets/images/savitha-avatar.png'
+              : draft.profile.avatarUrl,
+          },
+          projects: draft.projects.map((p) => ({
+            ...p,
+            imageUrl: p.imageUrl?.startsWith('data:') ? undefined : p.imageUrl,
+          })),
+          gallery: (draft.gallery || []).filter((g) => !g.url.startsWith('data:')),
+        };
+        const compactEncoded = btoa(encodeURIComponent(JSON.stringify(compact)));
+        generatedUrl = `${window.location.origin}${window.location.pathname}?sync=${compactEncoded}`;
+        notify('Generated text & links Sync Link (use Export/Import JSON to move uploaded photos offline).');
+      }
+      setSyncUrl(generatedUrl);
+      if (generatedUrl.length <= 2400) {
+        const qr = await QRCode.toDataURL(generatedUrl, {
+          width: 160,
+          margin: 1,
+          color: { dark: '#818cf8', light: '#0c0c0e' },
+        }).catch(() => null);
+        setSyncQrUrl(qr);
+      } else {
+        setSyncQrUrl(null);
+      }
+    } catch {
+      notify('Portfolio data too large for URL encoding; use Export JSON backup.');
+    }
+  };
+
+  const handleDeleteSubmission = async (id: string) => {
+    if (!token) return;
+    await deleteSubmissionLocally(id);
+    setSubmissions((prev) => prev.filter((item) => item.id !== id));
+    try {
+      await fetch(`/api/admin/submissions/${id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+    } catch {
+      // Ignored on static host
+    }
+    notify('Inquiry deleted.');
+  };
+
+  const handleDeleteUploadedFile = async (filename: string) => {
+    if (!tokenRef.current) return;
+    await removeFileLocally(filename);
+    try {
+      await fetch(`/api/downloads/${encodeURIComponent(filename)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${tokenRef.current}` },
+      });
+    } catch {
+      // Ignored on static host
+    }
+    await onRefreshUploads();
+    window.dispatchEvent(new Event('portfolio-files-updated'));
+    notify(`Removed ${filename}.`);
+  };
+
+  const handleProjectImageUpload = async (projectId: string, e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const compressed = await compressImageFile(file, 1000, 750, 0.85);
+      const next: PortfolioData = {
+        ...draft,
+        projects: draft.projects.map((p) =>
+          p.id === projectId ? { ...p, imageUrl: compressed } : p
+        ),
+      };
+      setDraft(next);
+      await persistPortfolio(next, 'Project cover image updated.');
+    } catch {
+      notify('Failed to upload project image.');
+    }
+  };
+
+  const handleAdminCvUpload = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !file.name.toLowerCase().endsWith('.pdf')) {
+      notify('Please choose a valid PDF file.');
+      return;
+    }
+    try {
+      const base64Data = await readFileAsDataUrl(file);
+      await saveFileLocally({
+        filename: file.name,
+        size: file.size,
+        uploadedAt: new Date().toISOString(),
+        url: base64Data,
+      });
+      await fetch('/api/upload-cv', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(tokenRef.current ? { Authorization: `Bearer ${tokenRef.current}` } : {}),
+        },
+        body: JSON.stringify({ filename: file.name, base64Data }),
+      }).catch(() => {});
+      await onRefreshUploads();
+      window.dispatchEvent(new Event('portfolio-files-updated'));
+      notify(`Uploaded CV "${file.name}".`);
+    } catch {
+      notify('Failed to upload CV PDF.');
+    }
+  };
+
+  const handleAdminAudioUpload = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!/\.(mp3|wav|m4a|ogg|mpeg)$/i.test(file.name) && !file.type.startsWith('audio/')) {
+      notify('Please choose a valid audio file (MP3, WAV, M4A, OGG).');
+      return;
+    }
+    try {
+      const base64Data = await readFileAsDataUrl(file);
+      await saveFileLocally({
+        filename: file.name,
+        size: file.size,
+        uploadedAt: new Date().toISOString(),
+        url: base64Data,
+      });
+      await fetch('/api/upload-cv', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(tokenRef.current ? { Authorization: `Bearer ${tokenRef.current}` } : {}),
+        },
+        body: JSON.stringify({ filename: file.name, base64Data }),
+      }).catch(() => {});
+      await onRefreshUploads();
+      window.dispatchEvent(new Event('portfolio-files-updated'));
+      notify(`Uploaded audio track "${file.name}".`);
+    } catch {
+      notify('Failed to upload audio track.');
+    }
+  };
+
+  const handleAdminGalleryUpload = async (e: ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (files.length === 0) return;
+    try {
+      const added = [];
+      for (const file of files) {
+        if (!isImageFile(file)) continue;
+        const url = await compressImageFile(file, 900, 900, 0.8);
+        added.push({
+          id: `gal-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          url,
+          title: file.name.replace(/\.[^/.]+$/, '') || 'Album Photo',
+          caption: '',
+          createdAt: new Date().toISOString(),
+        });
+      }
+      if (added.length === 0) {
+        notify('Please choose valid image files.');
+        return;
+      }
+      const next: PortfolioData = {
+        ...draft,
+        gallery: [...added, ...(draft.gallery || [])],
+      };
+      setDraft(next);
+      await persistPortfolio(next, `Added ${added.length} photo(s) to gallery.`);
+    } catch {
+      notify('Failed to upload gallery photos.');
+    }
+  };
+
+  if (!token) {
+    return (
+      <div className="relative z-10 flex min-h-screen items-center justify-center px-4 py-12">
+        <div className="w-full max-w-md space-y-6 rounded-2xl border border-white/10 bg-[#0c0c0e]/95 p-8 shadow-2xl backdrop-blur-xl">
+          <div className="flex items-center justify-between">
+            <button
+              type="button"
+              onClick={onBackToPortfolio}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-xs font-mono text-slate-300 hover:bg-white/10 hover:text-white transition-colors cursor-pointer"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              <span>Back to Home</span>
+            </button>
+            <LockKeyhole className="h-5 w-5 text-indigo-400" />
+          </div>
+
+          <div className="space-y-1">
+            <h1 className="text-xl font-bold text-slate-100">Admin Console</h1>
+            <p className="text-xs text-slate-400">
+              Enter your passcode to manage portfolio sections, media, and contact inquiries.
+            </p>
+          </div>
+
+          <form onSubmit={handleLogin} className="space-y-4">
+            <div className="space-y-1.5">
+              <label htmlFor="admin-passcode" className="block text-xs font-mono text-slate-400">
+                Passcode
+              </label>
+              <input
+                id="admin-passcode"
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="Enter passcode"
+                autoFocus
+                className="w-full rounded-xl border border-white/10 bg-[#050506] px-4 py-2.5 text-sm font-mono text-slate-100 outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500"
+              />
+            </div>
+
+            {loginError && (
+              <p className="rounded-lg border border-red-900/40 bg-red-950/30 p-2.5 text-xs text-red-400">
+                {loginError}
+              </p>
+            )}
+
+            <button
+              type="submit"
+              disabled={loggingIn}
+              className="w-full rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 py-2.5 text-sm font-semibold text-white hover:from-blue-500 hover:to-indigo-500 transition-all cursor-pointer disabled:opacity-60"
+            >
+              {loggingIn ? 'Verifying...' : 'Unlock Workspace'}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  const tabs: Array<{ id: AdminSection; label: string; icon: typeof User }> = [
+    { id: 'profile', label: 'Profile & Stats', icon: User },
+    { id: 'experience', label: 'Experience', icon: Briefcase },
+    { id: 'projects', label: 'Projects', icon: Code2 },
+    { id: 'skills', label: 'Skills', icon: FileText },
+    { id: 'education', label: 'Education', icon: GraduationCap },
+    { id: 'gallery', label: 'Gallery & CVs', icon: ImageIcon },
+    { id: 'inbox', label: `Inbox (${submissions.length})`, icon: Inbox },
+  ];
+
+  return (
+    <div className="relative z-10 min-h-screen w-full overflow-x-hidden px-3 pt-4 pb-24 sm:px-6 sm:pt-6 md:px-8 md:pt-8">
+      <div className="mx-auto max-w-5xl space-y-6">
+        {/* Admin Top Bar */}
+        <header className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/10 bg-[#0c0c0e]/90 px-4 py-3.5 backdrop-blur-md sm:gap-4 sm:px-5 sm:py-4">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={async () => {
+                if (autoSaveTimerRef.current !== null) {
+                  window.clearTimeout(autoSaveTimerRef.current);
+                  autoSaveTimerRef.current = null;
+                }
+                if (JSON.stringify(draft) !== lastSavedJsonRef.current) {
+                  await persistPortfolio(draft);
+                }
+                onBackToPortfolio();
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3.5 py-2 text-xs font-semibold text-slate-200 hover:bg-white/10 hover:text-white transition-colors cursor-pointer"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              <span>Back to Home</span>
+            </button>
+            <h1 className="text-lg font-bold text-slate-100">Admin Workspace</h1>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleGenerateSyncUrl}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs font-medium text-slate-300 hover:bg-white/10 cursor-pointer"
+            >
+              <Share2 className="h-3.5 w-3.5 text-teal-400" />
+              <span>Sync Link</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleExportBackup}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs font-medium text-slate-300 hover:bg-white/10 cursor-pointer"
+            >
+              <Download className="h-3.5 w-3.5 text-indigo-400" />
+              <span>Export JSON</span>
+            </button>
+
+            <label className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs font-medium text-slate-300 hover:bg-white/10 cursor-pointer">
+              <Upload className="h-3.5 w-3.5 text-teal-400" />
+              <span>Import JSON</span>
+              <input type="file" accept=".json" onChange={handleImportBackup} className="sr-only" />
+            </label>
+
+            <span className="text-xs font-mono text-emerald-400">
+              {autoSaveState === 'saving' ? 'Auto-saving...' : 'Saved automatically'}
+            </span>
+
+            <button
+              type="button"
+              onClick={() => persistPortfolio(draft, 'All portfolio changes saved.')}
+              disabled={saving}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 cursor-pointer disabled:opacity-60"
+            >
+              <Save className="h-3.5 w-3.5" />
+              <span>{saving ? 'Saving...' : 'Save Now'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleLogout}
+              title="Lock Admin Console"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-red-900/40 bg-red-950/30 px-3 py-2 text-xs font-medium text-red-300 hover:bg-red-950/50 cursor-pointer"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              <span>Lock</span>
+            </button>
+          </div>
+        </header>
+
+        {storageMode === 'ephemeral' && (
+          <div className="rounded-xl border border-amber-500/35 bg-amber-950/35 px-4 py-3 text-xs text-amber-200 leading-relaxed">
+            Vercel temporary storage is active: connect an Upstash Redis / Vercel KV database in your Vercel project Storage tab so changes sync permanently across all devices automatically.
+          </div>
+        )}
+
+        {statusMessage && (
+          <div className="rounded-xl border border-emerald-500/30 bg-emerald-950/40 px-4 py-2.5 text-xs font-medium text-emerald-300">
+            {statusMessage}
+          </div>
+        )}
+
+        {syncUrl && (
+          <div className="flex flex-col gap-3 rounded-xl border border-teal-500/30 bg-[#0c0c0e] p-3.5 text-xs sm:flex-row sm:items-center">
+            {syncQrUrl && (
+              <img
+                src={syncQrUrl}
+                alt="Mobile sync QR code"
+                className="h-24 w-24 shrink-0 self-center rounded-lg border border-white/10"
+              />
+            )}
+            <div className="min-w-0 flex-1 space-y-2">
+              <p className="font-mono text-[11px] text-teal-400">
+                Open this Sync Link on mobile (or scan QR) to transfer your current portfolio edits:
+              </p>
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  readOnly
+                  value={syncUrl}
+                  onClick={(e) => e.currentTarget.select()}
+                  className="min-w-0 flex-1 rounded-lg border border-white/10 bg-[#050506] px-2.5 py-1.5 font-mono text-slate-300 outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await navigator.clipboard.writeText(syncUrl);
+                    setCopiedSync(true);
+                    setTimeout(() => setCopiedSync(false), 2000);
+                  }}
+                  className="shrink-0 inline-flex items-center gap-1 rounded-lg bg-teal-500 px-3 py-1.5 font-semibold text-neutral-950 cursor-pointer"
+                >
+                  {copiedSync ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  <span>{copiedSync ? 'Copied' : 'Copy'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSyncUrl(null);
+                    setSyncQrUrl(null);
+                  }}
+                  aria-label="Close sync link panel"
+                  className="shrink-0 rounded-lg p-1.5 text-slate-400 hover:bg-white/10 hover:text-white cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Section Tabs */}
+        <div className="flex items-center gap-1.5 overflow-x-auto scrollbar-none pb-1">
+          {tabs.map((tab) => {
+            const Icon = tab.icon;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setSection(tab.id)}
+                className={`inline-flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                  section === tab.id
+                    ? 'border border-indigo-500/40 bg-indigo-500/15 text-indigo-300 font-semibold'
+                    : 'border border-white/10 bg-[#0c0c0e]/70 text-slate-400 hover:text-white'
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5" />
+                <span>{tab.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Section Editor Body */}
+        <div className="rounded-2xl border border-white/10 bg-[#0c0c0e]/85 p-4 backdrop-blur-md sm:p-6">
+          {section === 'profile' && (
+            <div className="space-y-6">
+              <div className="flex flex-col items-start gap-6 sm:flex-row sm:items-center">
+                <div className="relative h-48 w-40 shrink-0 overflow-hidden rounded-2xl border border-indigo-500/30 bg-[#050506] shadow-xl">
+                  <img
+                    src={draft.profile.avatarUrl || DEFAULT_AVATAR_URL}
+                    alt={draft.profile.name}
+                    onError={(e) => {
+                      if (e.currentTarget.src !== DEFAULT_AVATAR_URL) {
+                        e.currentTarget.src = DEFAULT_AVATAR_URL;
+                      }
+                    }}
+                    className="h-full w-full object-cover object-top"
+                  />
+                </div>
+                <div className="space-y-3">
+                  <div>
+                    <h2 className="text-sm font-bold text-slate-100">Profile Photo (Admin Only)</h2>
+                    <p className="mt-0.5 text-xs text-slate-400">
+                      Only you can update this photo from the Admin Console. Displayed at balanced portrait size on your portfolio.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <label className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 transition-colors cursor-pointer">
+                      <Upload className="h-3.5 w-3.5" />
+                      <span>Upload New Photo</span>
+                      <input type="file" accept="image/*" onChange={handleAvatarChange} className="sr-only" />
+                    </label>
+                    {draft.profile.avatarUrl !== DEFAULT_AVATAR_URL && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next: PortfolioData = {
+                            ...draft,
+                            profile: { ...draft.profile, avatarUrl: DEFAULT_AVATAR_URL },
+                          };
+                          setDraft(next);
+                          void persistPortfolio(next, 'Profile photo reset to default.');
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3.5 py-2 text-xs font-medium text-slate-300 hover:bg-white/10 cursor-pointer"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5 text-slate-400" />
+                        <span>Reset Default</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-mono text-slate-400">Display Name</label>
+                  <input
+                    type="text"
+                    value={draft.profile.name}
+                    onChange={(e) =>
+                      setDraft({ ...draft, profile: { ...draft.profile, name: e.target.value } })
+                    }
+                    className="w-full rounded-xl border border-white/10 bg-[#050506] px-3.5 py-2 text-sm text-slate-200 outline-none focus:border-indigo-500"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-mono text-slate-400">Role Title</label>
+                  <input
+                    type="text"
+                    value={draft.profile.title}
+                    onChange={(e) =>
+                      setDraft({ ...draft, profile: { ...draft.profile, title: e.target.value } })
+                    }
+                    className="w-full rounded-xl border border-white/10 bg-[#050506] px-3.5 py-2 text-sm text-slate-200 outline-none focus:border-indigo-500"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-mono text-slate-400">Primary Email</label>
+                  <input
+                    type="email"
+                    value={draft.profile.email}
+                    onChange={(e) =>
+                      setDraft({ ...draft, profile: { ...draft.profile, email: e.target.value } })
+                    }
+                    className="w-full rounded-xl border border-white/10 bg-[#050506] px-3.5 py-2 text-sm text-slate-200 outline-none focus:border-indigo-500"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-mono text-slate-400">Alternate Email</label>
+                  <input
+                    type="email"
+                    value={draft.profile.alternateEmail || ''}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        profile: { ...draft.profile, alternateEmail: e.target.value },
+                      })
+                    }
+                    className="w-full rounded-xl border border-white/10 bg-[#050506] px-3.5 py-2 text-sm text-slate-200 outline-none focus:border-indigo-500"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-mono text-slate-400">Primary Phone</label>
+                  <input
+                    type="text"
+                    value={draft.profile.phone}
+                    onChange={(e) =>
+                      setDraft({ ...draft, profile: { ...draft.profile, phone: e.target.value } })
+                    }
+                    className="w-full rounded-xl border border-white/10 bg-[#050506] px-3.5 py-2 text-sm text-slate-200 outline-none focus:border-indigo-500"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-mono text-slate-400">Alternate Phone</label>
+                  <input
+                    type="text"
+                    value={draft.profile.alternatePhone || ''}
+                    placeholder="+91-..."
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        profile: { ...draft.profile, alternatePhone: e.target.value },
+                      })
+                    }
+                    className="w-full rounded-xl border border-white/10 bg-[#050506] px-3.5 py-2 text-sm text-slate-200 outline-none focus:border-indigo-500"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-mono text-slate-400">Location</label>
+                  <input
+                    type="text"
+                    value={draft.profile.location}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        profile: { ...draft.profile, location: e.target.value },
+                      })
+                    }
+                    className="w-full rounded-xl border border-white/10 bg-[#050506] px-3.5 py-2 text-sm text-slate-200 outline-none focus:border-indigo-500"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-mono text-slate-400">Availability Status</label>
+                  <input
+                    type="text"
+                    value={draft.profile.availabilityText || 'Actively Seeking Opportunities'}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        profile: { ...draft.profile, availabilityText: e.target.value },
+                      })
+                    }
+                    className="w-full rounded-xl border border-white/10 bg-[#050506] px-3.5 py-2 text-sm text-slate-200 outline-none focus:border-indigo-500"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-4 border-t border-white/10 pt-4">
+                <h3 className="text-sm font-bold text-slate-200">Social Links (LinkedIn, GitHub, Twitter, Website)</h3>
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-xs font-mono text-indigo-300">LinkedIn URL</label>
+                    <input
+                      type="url"
+                      value={draft.profile.socials?.linkedin || ''}
+                      placeholder="https://www.linkedin.com/in/your-handle"
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          profile: {
+                            ...draft.profile,
+                            socials: { ...draft.profile.socials, linkedin: e.target.value },
+                          },
+                        })
+                      }
+                      className="w-full rounded-xl border border-white/10 bg-[#050506] px-3.5 py-2 text-sm font-mono text-slate-200 outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-mono text-slate-400">GitHub URL</label>
+                    <input
+                      type="url"
+                      value={draft.profile.socials?.github || ''}
+                      placeholder="https://github.com/your-handle"
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          profile: {
+                            ...draft.profile,
+                            socials: { ...draft.profile.socials, github: e.target.value },
+                          },
+                        })
+                      }
+                      className="w-full rounded-xl border border-white/10 bg-[#050506] px-3.5 py-2 text-sm font-mono text-slate-200 outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-mono text-slate-400">Twitter / X URL</label>
+                    <input
+                      type="url"
+                      value={draft.profile.socials?.twitter || ''}
+                      placeholder="https://twitter.com/your-handle"
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          profile: {
+                            ...draft.profile,
+                            socials: { ...draft.profile.socials, twitter: e.target.value },
+                          },
+                        })
+                      }
+                      className="w-full rounded-xl border border-white/10 bg-[#050506] px-3.5 py-2 text-sm font-mono text-slate-200 outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-mono text-slate-400">Portfolio Website URL</label>
+                    <input
+                      type="url"
+                      value={draft.profile.socials?.website || ''}
+                      placeholder="https://your-site.vercel.app"
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          profile: {
+                            ...draft.profile,
+                            socials: { ...draft.profile.socials, website: e.target.value },
+                          },
+                        })
+                      }
+                      className="w-full rounded-xl border border-white/10 bg-[#050506] px-3.5 py-2 text-sm font-mono text-slate-200 outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-4 border-t border-white/10 pt-4">
+                <h3 className="text-sm font-bold text-slate-200">Hero Banner &amp; Bio</h3>
+                <div>
+                  <label className="mb-1 block text-xs font-mono text-slate-400">Hero Headline</label>
+                  <input
+                    type="text"
+                    value={
+                      draft.profile.heroHeadline ??
+                      'Designing Scalable Architectures for Web Ecosystems.'
+                    }
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        profile: { ...draft.profile, heroHeadline: e.target.value },
+                      })
+                    }
+                    className="w-full rounded-xl border border-white/10 bg-[#050506] px-3.5 py-2 text-sm text-slate-200 outline-none focus:border-indigo-500"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-mono text-slate-400">Hero Subtitle</label>
+                  <textarea
+                    rows={2}
+                    value={
+                      draft.profile.heroSubtitle ??
+                      'I structure high-performance web products, interactive layouts, and solid APIs. Check out my timeline resume or reach out to arrange an interview.'
+                    }
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        profile: { ...draft.profile, heroSubtitle: e.target.value },
+                      })
+                    }
+                    className="w-full rounded-xl border border-white/10 bg-[#050506] p-3 text-sm text-slate-200 outline-none focus:border-indigo-500"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-mono text-slate-400">About Me Bio</label>
+                  <textarea
+                    rows={4}
+                    value={draft.profile.bio}
+                    onChange={(e) =>
+                      setDraft({ ...draft, profile: { ...draft.profile, bio: e.target.value } })
+                    }
+                    className="w-full rounded-xl border border-white/10 bg-[#050506] p-3 text-sm text-slate-200 outline-none focus:border-indigo-500"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-3 border-t border-white/10 pt-4">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-bold text-slate-200">Key Metrics Strip</h3>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDraft({
+                        ...draft,
+                        stats: [...draft.stats, { label: 'New Metric', val: '100%' }],
+                      })
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-indigo-500 cursor-pointer"
+                  >
+                    <Plus className="h-3 w-3" />
+                    <span>Add Metric</span>
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                  {draft.stats.map((stat, idx) => (
+                    <div key={idx} className="space-y-2 rounded-xl border border-white/10 bg-[#050506] p-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <input
+                          type="text"
+                          value={stat.val}
+                          onChange={(e) => {
+                            const next = [...draft.stats];
+                            next[idx] = { ...stat, val: e.target.value };
+                            setDraft({ ...draft, stats: next });
+                          }}
+                          className="w-full bg-transparent text-sm font-mono font-bold text-indigo-300 outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setDraft({
+                              ...draft,
+                              stats: draft.stats.filter((_, i) => i !== idx),
+                            })
+                          }
+                          aria-label="Remove metric"
+                          className="text-red-400 hover:text-red-300 cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                      <input
+                        type="text"
+                        value={stat.label}
+                        onChange={(e) => {
+                          const next = [...draft.stats];
+                          next[idx] = { ...stat, label: e.target.value };
+                          setDraft({ ...draft, stats: next });
+                        }}
+                        className="w-full bg-transparent text-xs text-slate-400 outline-none"
+                      />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {section === 'experience' && (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-bold text-slate-200">Work Experience</h2>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const item: ExperienceItem = {
+                      id: `exp-${Date.now()}`,
+                      company: 'New Organization',
+                      role: 'Senior Engineer',
+                      duration: '2025 - Present',
+                      description: 'Describe key architectural contributions and impact.',
+                      skills: ['TypeScript', 'React'],
+                    };
+                    setDraft({ ...draft, experience: [item, ...draft.experience] });
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 cursor-pointer"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>Add Role</span>
+                </button>
+              </div>
+
+              {draft.experience.map((exp, idx) => (
+                <div key={exp.id} className="space-y-3 rounded-xl border border-white/10 bg-[#050506] p-4">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                    <input
+                      type="text"
+                      value={exp.role}
+                      placeholder="Role"
+                      onChange={(e) => {
+                        const next = [...draft.experience];
+                        next[idx] = { ...exp, role: e.target.value };
+                        setDraft({ ...draft, experience: next });
+                      }}
+                      className="rounded-lg border border-white/10 bg-[#0c0c0e] px-3 py-2 text-xs text-slate-200"
+                    />
+                    <input
+                      type="text"
+                      value={exp.company}
+                      placeholder="Company"
+                      onChange={(e) => {
+                        const next = [...draft.experience];
+                        next[idx] = { ...exp, company: e.target.value };
+                        setDraft({ ...draft, experience: next });
+                      }}
+                      className="rounded-lg border border-white/10 bg-[#0c0c0e] px-3 py-2 text-xs text-slate-200"
+                    />
+                    <input
+                      type="text"
+                      value={exp.duration}
+                      placeholder="Duration"
+                      onChange={(e) => {
+                        const next = [...draft.experience];
+                        next[idx] = { ...exp, duration: e.target.value };
+                        setDraft({ ...draft, experience: next });
+                      }}
+                      className="rounded-lg border border-white/10 bg-[#0c0c0e] px-3 py-2 text-xs font-mono text-slate-200"
+                    />
+                  </div>
+                  <textarea
+                    rows={2}
+                    value={exp.description}
+                    onChange={(e) => {
+                      const next = [...draft.experience];
+                      next[idx] = { ...exp, description: e.target.value };
+                      setDraft({ ...draft, experience: next });
+                    }}
+                    className="w-full rounded-lg border border-white/10 bg-[#0c0c0e] p-2.5 text-xs text-slate-300"
+                  />
+                  <div className="flex items-center justify-between gap-3">
+                    <input
+                      type="text"
+                      value={exp.skills.join(', ')}
+                      placeholder="Comma-separated skills"
+                      onChange={(e) => {
+                        const next = [...draft.experience];
+                        next[idx] = {
+                          ...exp,
+                          skills: e.target.value
+                            .split(',')
+                            .map((s) => s.trim())
+                            .filter(Boolean),
+                        };
+                        setDraft({ ...draft, experience: next });
+                      }}
+                      className="flex-1 rounded-lg border border-white/10 bg-[#0c0c0e] px-3 py-1.5 text-xs font-mono text-indigo-300"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDraft({
+                          ...draft,
+                          experience: draft.experience.filter((x) => x.id !== exp.id),
+                        })
+                      }
+                      aria-label="Remove role"
+                      className="rounded-lg p-2 text-red-400 hover:bg-red-950/40 cursor-pointer"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {section === 'projects' && (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-bold text-slate-200">Projects</h2>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const item: ProjectItem = {
+                      id: `proj-${Date.now()}`,
+                      title: 'New Project',
+                      description: 'Brief summary of architecture and engineering outcome.',
+                      githubUrl: 'https://github.com',
+                      technologies: ['React', 'TypeScript'],
+                    };
+                    setDraft({ ...draft, projects: [item, ...draft.projects] });
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 cursor-pointer"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>Add Project</span>
+                </button>
+              </div>
+
+              {draft.projects.map((proj, idx) => (
+                <div key={proj.id} className="space-y-3 rounded-xl border border-white/10 bg-[#050506] p-4">
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+                    {proj.imageUrl && (
+                      <img
+                        src={proj.imageUrl}
+                        alt={proj.title}
+                        className="h-24 w-36 shrink-0 rounded-lg border border-white/10 object-cover"
+                      />
+                    )}
+                    <label className="inline-flex items-center gap-1.5 self-start rounded-lg border border-white/10 bg-[#0c0c0e] px-3 py-2 text-xs text-slate-200 hover:bg-white/10 cursor-pointer">
+                      <Upload className="h-3.5 w-3.5 text-indigo-400" />
+                      <span>{proj.imageUrl ? 'Change Project Image' : 'Upload Project Image'}</span>
+                      <input
+                        type="file"
+                        accept="image/*"
+                        onChange={(e) => handleProjectImageUpload(proj.id, e)}
+                        className="sr-only"
+                      />
+                    </label>
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                    <input
+                      type="text"
+                      value={proj.title}
+                      placeholder="Project Title"
+                      onChange={(e) => {
+                        const next = [...draft.projects];
+                        next[idx] = { ...proj, title: e.target.value };
+                        setDraft({ ...draft, projects: next });
+                      }}
+                      className="rounded-lg border border-white/10 bg-[#0c0c0e] px-3 py-2 text-xs text-slate-200"
+                    />
+                    <input
+                      type="text"
+                      value={proj.liveUrl || ''}
+                      placeholder="Live Demo URL"
+                      onChange={(e) => {
+                        const next = [...draft.projects];
+                        next[idx] = { ...proj, liveUrl: e.target.value };
+                        setDraft({ ...draft, projects: next });
+                      }}
+                      className="rounded-lg border border-white/10 bg-[#0c0c0e] px-3 py-2 text-xs font-mono text-slate-200"
+                    />
+                    <input
+                      type="text"
+                      value={proj.githubUrl || ''}
+                      placeholder="Source Repository URL"
+                      onChange={(e) => {
+                        const next = [...draft.projects];
+                        next[idx] = { ...proj, githubUrl: e.target.value };
+                        setDraft({ ...draft, projects: next });
+                      }}
+                      className="rounded-lg border border-white/10 bg-[#0c0c0e] px-3 py-2 text-xs font-mono text-slate-200"
+                    />
+                  </div>
+                  <textarea
+                    rows={2}
+                    value={proj.description}
+                    onChange={(e) => {
+                      const next = [...draft.projects];
+                      next[idx] = { ...proj, description: e.target.value };
+                      setDraft({ ...draft, projects: next });
+                    }}
+                    className="w-full rounded-lg border border-white/10 bg-[#0c0c0e] p-2.5 text-xs text-slate-300"
+                  />
+                  <div className="flex items-center justify-between gap-3">
+                    <input
+                      type="text"
+                      value={proj.technologies.join(', ')}
+                      placeholder="Technologies (comma-separated)"
+                      onChange={(e) => {
+                        const next = [...draft.projects];
+                        next[idx] = {
+                          ...proj,
+                          technologies: e.target.value
+                            .split(',')
+                            .map((s) => s.trim())
+                            .filter(Boolean),
+                        };
+                        setDraft({ ...draft, projects: next });
+                      }}
+                      className="flex-1 rounded-lg border border-white/10 bg-[#0c0c0e] px-3 py-1.5 text-xs font-mono text-indigo-300"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDraft({
+                          ...draft,
+                          projects: draft.projects.filter((x) => x.id !== proj.id),
+                        })
+                      }
+                      aria-label="Remove project"
+                      className="rounded-lg p-2 text-red-400 hover:bg-red-950/40 cursor-pointer"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {section === 'skills' && (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-bold text-slate-200">Expertise Matrix</h2>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const item: SkillItem = {
+                      id: `s-${Date.now()}`,
+                      name: 'New Skill',
+                      category: 'Frontend',
+                      level: 85,
+                    };
+                    setDraft({ ...draft, skills: [...draft.skills, item] });
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 cursor-pointer"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>Add Skill</span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                {draft.skills.map((skill, idx) => (
+                  <div
+                    key={skill.id}
+                    className="flex flex-wrap items-center gap-2 rounded-xl border border-white/10 bg-[#050506] p-3 sm:flex-nowrap"
+                  >
+                    <input
+                      type="text"
+                      value={skill.name}
+                      onChange={(e) => {
+                        const next = [...draft.skills];
+                        next[idx] = { ...skill, name: e.target.value };
+                        setDraft({ ...draft, skills: next });
+                      }}
+                      className="min-w-[140px] flex-1 rounded-lg border border-white/10 bg-[#0c0c0e] px-2.5 py-1.5 text-xs text-slate-200"
+                    />
+                    <select
+                      value={skill.category}
+                      onChange={(e) => {
+                        const next = [...draft.skills];
+                        next[idx] = { ...skill, category: e.target.value };
+                        setDraft({ ...draft, skills: next });
+                      }}
+                      className="rounded-lg border border-white/10 bg-[#0c0c0e] px-2 py-1.5 text-xs text-slate-300"
+                    >
+                      <option value="Frontend">Frontend</option>
+                      <option value="Backend">Backend</option>
+                      <option value="Tools">Tools</option>
+                      <option value="Soft Skills">Soft Skills</option>
+                    </select>
+                    <input
+                      type="number"
+                      min={1}
+                      max={100}
+                      value={skill.level}
+                      onChange={(e) => {
+                        const next = [...draft.skills];
+                        next[idx] = { ...skill, level: Number(e.target.value) || 0 };
+                        setDraft({ ...draft, skills: next });
+                      }}
+                      className="w-16 rounded-lg border border-white/10 bg-[#0c0c0e] px-2 py-1.5 text-xs font-mono text-indigo-300 tabular-nums"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDraft({ ...draft, skills: draft.skills.filter((s) => s.id !== skill.id) })
+                      }
+                      aria-label="Remove skill"
+                      className="rounded-lg p-1.5 text-red-400 hover:bg-red-950/40 cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {section === 'education' && (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-bold text-slate-200">Education</h2>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const item: EducationItem = {
+                      id: `edu-${Date.now()}`,
+                      institution: 'University Name',
+                      degree: 'Degree Program',
+                      duration: '2020 - 2024',
+                      description: '',
+                    };
+                    setDraft({ ...draft, education: [...draft.education, item] });
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 cursor-pointer"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>Add Degree</span>
+                </button>
+              </div>
+
+              {draft.education.map((edu, idx) => (
+                <div key={edu.id} className="space-y-3 rounded-xl border border-white/10 bg-[#050506] p-4">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                    <input
+                      type="text"
+                      value={edu.degree}
+                      placeholder="Degree"
+                      onChange={(e) => {
+                        const next = [...draft.education];
+                        next[idx] = { ...edu, degree: e.target.value };
+                        setDraft({ ...draft, education: next });
+                      }}
+                      className="rounded-lg border border-white/10 bg-[#0c0c0e] px-3 py-2 text-xs text-slate-200"
+                    />
+                    <input
+                      type="text"
+                      value={edu.institution}
+                      placeholder="Institution"
+                      onChange={(e) => {
+                        const next = [...draft.education];
+                        next[idx] = { ...edu, institution: e.target.value };
+                        setDraft({ ...draft, education: next });
+                      }}
+                      className="rounded-lg border border-white/10 bg-[#0c0c0e] px-3 py-2 text-xs text-slate-200"
+                    />
+                    <input
+                      type="text"
+                      value={edu.duration}
+                      placeholder="Duration"
+                      onChange={(e) => {
+                        const next = [...draft.education];
+                        next[idx] = { ...edu, duration: e.target.value };
+                        setDraft({ ...draft, education: next });
+                      }}
+                      className="rounded-lg border border-white/10 bg-[#0c0c0e] px-3 py-2 text-xs font-mono text-slate-200"
+                    />
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <input
+                      type="text"
+                      value={edu.description || ''}
+                      placeholder="Highlights or specialization"
+                      onChange={(e) => {
+                        const next = [...draft.education];
+                        next[idx] = { ...edu, description: e.target.value };
+                        setDraft({ ...draft, education: next });
+                      }}
+                      className="flex-1 rounded-lg border border-white/10 bg-[#0c0c0e] px-3 py-1.5 text-xs text-slate-300"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDraft({
+                          ...draft,
+                          education: draft.education.filter((x) => x.id !== edu.id),
+                        })
+                      }
+                      aria-label="Remove degree"
+                      className="rounded-lg p-2 text-red-400 hover:bg-red-950/40 cursor-pointer"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {section === 'gallery' && (
+            <div className="space-y-6">
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-sm font-bold text-slate-200">Uploaded CV Documents</h2>
+                  <label className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 cursor-pointer">
+                    <Upload className="h-3.5 w-3.5" />
+                    <span>Upload CV (PDF)</span>
+                    <input type="file" accept=".pdf" onChange={handleAdminCvUpload} className="sr-only" />
+                  </label>
+                </div>
+                {uploadedFiles.filter((f) => f.filename.toLowerCase().endsWith('.pdf')).length === 0 ? (
+                  <p className="text-xs text-slate-400">No custom CV files uploaded yet.</p>
+                ) : (
+                  <div className="space-y-2">
+                    {uploadedFiles
+                      .filter((f) => f.filename.toLowerCase().endsWith('.pdf'))
+                      .map((file) => (
+                        <div
+                          key={file.filename}
+                          className="flex items-center justify-between rounded-xl border border-white/10 bg-[#050506] px-4 py-3 text-xs"
+                        >
+                          <div>
+                            <p className="font-mono font-semibold text-slate-200">{file.filename}</p>
+                            <p className="text-slate-400 tabular-nums">
+                              {Math.max(1, Math.round(file.size / 1024))} KB
+                            </p>
+                          </div>
+                          {file.filename !== 'Resume_Savitha_S.pdf' && (
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteUploadedFile(file.filename)}
+                              className="rounded-lg p-1.5 text-red-400 hover:bg-red-950/40 cursor-pointer"
+                              aria-label={`Delete ${file.filename}`}
+                            >
+                              <Trash2 className="h-4 w-4" />
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-3 border-t border-white/10 pt-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="flex items-center gap-2 text-sm font-bold text-slate-200">
+                    <Music className="h-4 w-4 text-indigo-400" />
+                    <span>Custom Audio Tracks (Optional)</span>
+                  </h2>
+                  <label className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-white/10 cursor-pointer">
+                    <Upload className="h-3.5 w-3.5 text-teal-400" />
+                    <span>Upload Audio Track</span>
+                    <input type="file" accept="audio/*" onChange={handleAdminAudioUpload} className="sr-only" />
+                  </label>
+                </div>
+                {uploadedFiles.filter((f) => /\.(mp3|wav|m4a|ogg|mpeg)$/i.test(f.filename)).length === 0 ? (
+                  <p className="text-xs text-slate-400">
+                    Using built-in developer focus synth tracks. Upload a custom MP3/WAV here if desired.
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {uploadedFiles
+                      .filter((f) => /\.(mp3|wav|m4a|ogg|mpeg)$/i.test(f.filename))
+                      .map((file) => (
+                        <div
+                          key={file.filename}
+                          className="flex items-center justify-between rounded-xl border border-white/10 bg-[#050506] px-4 py-3 text-xs"
+                        >
+                          <div>
+                            <p className="font-mono font-semibold text-slate-200">{file.filename}</p>
+                            <p className="text-slate-400 tabular-nums">
+                              {Math.max(1, Math.round(file.size / 1024))} KB
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteUploadedFile(file.filename)}
+                            className="rounded-lg p-1.5 text-red-400 hover:bg-red-950/40 cursor-pointer"
+                            aria-label={`Delete ${file.filename}`}
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </button>
+                        </div>
+                      ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-3 border-t border-white/10 pt-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-sm font-bold text-slate-200">
+                    Album Gallery ({(draft.gallery || []).length})
+                  </h2>
+                  <label className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-500 cursor-pointer">
+                    <Upload className="h-3.5 w-3.5" />
+                    <span>Upload Photos</span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      multiple
+                      onChange={handleAdminGalleryUpload}
+                      className="sr-only"
+                    />
+                  </label>
+                </div>
+                {(draft.gallery || []).length === 0 ? (
+                  <p className="text-xs text-slate-400">
+                    No photos in the album yet. Upload photos here to publish them to your Album Gallery.
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3">
+                    {(draft.gallery || []).map((photo, idx) => (
+                      <div
+                        key={photo.id}
+                        className="overflow-hidden rounded-xl border border-white/10 bg-[#050506]"
+                      >
+                        <img
+                          src={photo.url}
+                          alt={photo.title}
+                          className="aspect-square w-full object-cover"
+                        />
+                        <div className="space-y-2 p-3">
+                          <input
+                            type="text"
+                            value={photo.title}
+                            placeholder="Photo Title"
+                            onChange={(e) => {
+                              const nextGallery = [...(draft.gallery || [])];
+                              nextGallery[idx] = { ...photo, title: e.target.value };
+                              setDraft({ ...draft, gallery: nextGallery });
+                            }}
+                            className="w-full rounded-lg border border-white/10 bg-[#0c0c0e] px-2.5 py-1.5 text-xs text-slate-200"
+                          />
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="text"
+                              value={photo.caption || ''}
+                              placeholder="Caption (optional)"
+                              onChange={(e) => {
+                                const nextGallery = [...(draft.gallery || [])];
+                                nextGallery[idx] = { ...photo, caption: e.target.value };
+                                setDraft({ ...draft, gallery: nextGallery });
+                              }}
+                              className="w-full rounded-lg border border-white/10 bg-[#0c0c0e] px-2.5 py-1.5 text-xs text-slate-400"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const next: PortfolioData = {
+                                  ...draft,
+                                  gallery: (draft.gallery || []).filter((g) => g.id !== photo.id),
+                                };
+                                setDraft(next);
+                                void persistPortfolio(next, 'Photo deleted from Album Gallery.');
+                              }}
+                              aria-label="Remove photo"
+                              className="rounded-lg p-1.5 text-red-400 hover:bg-red-950/40 cursor-pointer"
+                            >
+                              <Trash2 className="h-4 w-4" />
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {section === 'inbox' && (
+            <div className="space-y-4">
+              <h2 className="text-sm font-bold text-slate-200">Contact Inquiries</h2>
+              {loadingInbox ? (
+                <p className="text-xs text-slate-400">Loading inquiries...</p>
+              ) : submissions.length === 0 ? (
+                <p className="text-xs text-slate-400">No contact submissions received yet.</p>
+              ) : (
+                <div className="space-y-3">
+                  {submissions.map((item) => (
+                    <div
+                      key={item.id}
+                      className="space-y-2 rounded-xl border border-white/10 bg-[#050506] p-4"
+                    >
+                      <div className="flex items-start justify-between gap-4">
+                        <div>
+                          <h3 className="text-sm font-bold text-slate-100">{item.subject}</h3>
+                          <p className="text-xs font-mono text-indigo-400">
+                            {item.name} · {item.email}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteSubmission(item.id)}
+                          aria-label="Delete inquiry"
+                          className="rounded-lg p-1.5 text-red-400 hover:bg-red-950/40 cursor-pointer"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
+                      <p className="text-xs text-slate-300 leading-relaxed">{item.message}</p>
+                      <p className="text-[11px] font-mono text-slate-500">
+                        {new Date(item.createdAt).toLocaleString()}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
